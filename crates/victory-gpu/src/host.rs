@@ -11288,6 +11288,14 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
+            let (diff_looked, diff_sent) = crate::shadow::take_diff_stats();
+            if diff_looked > 0.0 {
+                tracing::info!(
+                    "refreshes of copies in the card's memory: {:.1} MB a frame looked at, {:.1} MB differed and went up (VICTORY_SEND_DIFF)",
+                    diff_looked / frames.max(1.0),
+                    diff_sent / frames.max(1.0)
+                );
+            }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \

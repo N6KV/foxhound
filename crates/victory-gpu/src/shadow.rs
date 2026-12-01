@@ -2679,6 +2679,60 @@ fn land_echo() -> bool {
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Since the last frame-rate line: bytes of copies in the card's memory that
+/// refreshes looked at ([`Shadow::copy`] with [`send_diff`]), and of those the
+/// bytes that differed and go up.
+pub(crate) static DIFF_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The piece refreshes compare in: what differs goes up in whole pieces.
+const DIFF_PIECE: usize = 256;
+
+thread_local! {
+    /// Title bytes a refresh reads before it compares ([`Shadow::copy`]).
+    static DIFF_TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether refreshes of copies in the card's memory send only the pieces
+/// that differ from the CPU's side (`VICTORY_SEND_DIFF=1`; off by default).
+///
+/// Measured (RTX 4060 on PCIe 3.0 x8 with a resizable BAR, 2026-12-01): of
+/// about 400 MB a frame refreshed only 28-48 MB differed, so 90% less went up,
+/// but the compare cost the refreshes about 15 ms a frame and the frame rate
+/// stayed at 8-9 fps. Worth trying where the bus, not the CPU, is the limit.
+fn send_diff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_DIFF").is_some_and(|v| v == "1"))
+}
+
+/// Copies the pieces of `new` that differ from `held` into `held` and returns
+/// them as joined runs `(from, to)` of offsets; `piece` bytes at a time (the
+/// last piece may be shorter).
+fn diff_into(held: &mut [u8], new: &[u8], piece: usize) -> Vec<(usize, usize)> {
+    debug_assert_eq!(held.len(), new.len());
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    for (h, n) in held.chunks_mut(piece).zip(new.chunks(piece)) {
+        let end = at + h.len();
+        if h != n {
+            h.copy_from_slice(n);
+            match runs.last_mut() {
+                Some(last) if last.1 == at => last.1 = end,
+                _ => runs.push((at, end)),
+            }
+        }
+        at = end;
+    }
+    runs
+}
+
+/// For the frame-rate line: refreshed bytes of copies in the card's memory
+/// and the share that went up, since the last call, in MB.
+pub(crate) fn take_diff_stats() -> (f64, f64) {
+    let looked = DIFF_STATS[0].swap(0, Ordering::Relaxed);
+    let sent = DIFF_STATS[1].swap(0, Ordering::Relaxed);
+    (looked as f64 / 1e6, sent as f64 / 1e6)
+}
+
 /// Title memory the title asked for write-combined (the console's 0x400
 /// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
 static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
@@ -5076,6 +5130,25 @@ impl Shadow {
                 crate::host::copy_mapped(unsafe { self.data.add(a) }, (start + a) as *const u8, b - a, false);
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
+        } else if self.card.is_some() && send_diff() && to - from >= DIFF_PIECE * 4 {
+            // Only what differs from the CPU's side goes up: the write watch
+            // names 64 KiB pages, and a page the title changed one word of
+            // went up whole (95-110 MB a frame on an RTX 4060, PCIe 3.0 x8).
+            let runs = DIFF_TITLE.with_borrow_mut(|title| {
+                title.resize(to - from, 0);
+                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+                // SAFETY: inside the mapping of the copy's CPU side, which
+                // nothing else writes there while a refresh holds the range.
+                let held = unsafe { std::slice::from_raw_parts_mut(at, to - from) };
+                diff_into(held, title, DIFF_PIECE)
+            });
+            let sent: usize = runs.iter().map(|(a, b)| b - a).sum();
+            DIFF_STATS[0].fetch_add((to - from) as u64, Ordering::Relaxed);
+            DIFF_STATS[1].fetch_add(sent as u64, Ordering::Relaxed);
+            self.changed(from - start, to - start);
+            let base = from - start;
+            self.card_changed_runs(runs.into_iter().map(|(a, b)| (base + a, base + b)));
+            return to - from;
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
         }
@@ -7326,4 +7399,28 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod diff_tests {
+    use super::diff_into;
+
+    #[test]
+    fn only_differing_pieces_are_copied_and_joined() {
+        let mut held = vec![0u8; 1000];
+        let mut new = held.clone();
+        new[10] = 1; // piece 0
+        new[300] = 2; // piece 1, joins piece 0
+        new[999] = 3; // last, short piece (768..1000)
+        let runs = diff_into(&mut held, &new, 256);
+        assert_eq!(runs, vec![(0, 512), (768, 1000)]);
+        assert_eq!(held, new);
+    }
+
+    #[test]
+    fn nothing_differs_nothing_goes_up() {
+        let mut held = vec![7u8; 4096];
+        let new = held.clone();
+        assert!(diff_into(&mut held, &new, 256).is_empty());
+    }
 }
