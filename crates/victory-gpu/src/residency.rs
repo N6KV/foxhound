@@ -110,11 +110,31 @@ pub(crate) fn limited_host_ram() -> bool {
     })
 }
 
+/// Free physical memory at or under which pressure begins:
+/// `VICTORY_PRESSURE_PHYSICAL_MB` (2,560 by default; it ends 1 GiB above).
+/// It began at 3 GiB and ended at 5 GiB: on a 32 GB PC with the title at
+/// 25-27 GB committed the free memory sits between the two for whole
+/// sessions (a Ryzen 7 5800X / RTX 4060 log: 3,025 MB free, 13 GB of commit
+/// left), so texture prefetch stayed at 64 MB a frame and objects loaded late.
+fn physical_floor() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_PRESSURE_PHYSICAL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(2560 * MIB, |mb| mb.clamp(512, 16_384) * MIB)
+    })
+}
+
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+    pressure_with(physical_floor(), was, physical, commit)
+}
+
+fn pressure_with(floor: u64, was: bool, physical: u64, commit: u64) -> bool {
     if was {
-        physical < 5 * GIB || commit < 6 * GIB
+        physical < floor + GIB || commit < 6 * GIB
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        physical <= floor || commit <= 4 * GIB
     }
 }
 
@@ -194,12 +214,14 @@ mod tests {
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 3 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 4 * GIB, 7 * GIB));
-        assert!(next_pressure(true, 6 * GIB, 5 * GIB));
-        assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
-        assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        let floor = 2560 * MIB;
+        assert!(pressure_with(floor, false, 12 * GIB, 4 * GIB));
+        assert!(pressure_with(floor, false, 2 * GIB, 16 * GIB));
+        assert!(!pressure_with(floor, false, 3 * GIB, 16 * GIB));
+        assert!(pressure_with(floor, true, 3 * GIB, 7 * GIB));
+        assert!(pressure_with(floor, true, 6 * GIB, 5 * GIB));
+        assert!(!pressure_with(floor, true, 4 * GIB, 6 * GIB));
+        assert!(!pressure_with(floor, false, 4 * GIB, 5 * GIB));
     }
 
     #[test]
