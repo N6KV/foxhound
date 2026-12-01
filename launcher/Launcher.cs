@@ -639,6 +639,14 @@ namespace Foxhound
             }
             env["VICTORY_LOG"] = s.Get("log", "full") == "warn" ? "warn" : "info";
             if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
+            // Cards under 10 GB: the title's windows and the sends in card memory the CPU maps (a resizable BAR;
+            // without one the layer keeps them where they were). Not VICTORY_WC_BAR: with it the lighting jumped from
+            // frame to frame (RTX 4060 8 GB on PCIe 3.0 x8, 2026-12-01).
+            if (card.Gb > 0 && card.Gb < 10)
+            {
+                env["VICTORY_WINDOWS_BAR_MB"] = "1024";
+                env["VICTORY_SEND_BAR"] = "1";
+            }
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
                 string line = raw.Trim();
@@ -1445,6 +1453,8 @@ namespace Foxhound
         MenuForm menu;
         Process game;          // the running title
         Process tool;          // a preparing tool
+        Process background;    // `victory warm` left compiling while the title runs (after Skip)
+        volatile bool skippedWarm;
         volatile bool cancelled;
         StreamWriter log;
         string logPath = "";
@@ -1736,8 +1746,9 @@ namespace Foxhound
             string console = Settings.SeriesS(store) ? "series-s" : "series-x";
             cancelled = false;
             loading = new LoadingForm();
-            loading.Skipped += delegate { EndProcess(tool); };
-            loading.Cancelled += delegate { cancelled = true; EndProcess(tool); EndProcess(game); };
+            skippedWarm = false;
+            loading.Skipped += delegate { skippedWarm = true; EndProcess(tool); };
+            loading.Cancelled += delegate { cancelled = true; EndProcess(tool); EndProcess(game); EndProcess(background); };
             loading.Show();
             Hide();
             Thread t = new Thread(delegate() { Prepare(exe, console, env, fetchD3d12); });
@@ -1823,6 +1834,9 @@ namespace Foxhound
                 });
                 Ui(delegate { if (loading != null) loading.CanSkip(false); });
                 if (cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
+                // Skipped: the rest is compiled on, by a few processes at idle priority, while the title runs
+                // (what is made is written down at once, so the next start begins where this one ended).
+                if (skippedWarm && !prepareOnly) StartBackgroundWarm(toolEnv, prepLog);
                 if (prepareOnly)
                 {
                     Ui(delegate { if (loading != null) { loading.Close(); loading = null; } Application.Exit(); });
@@ -1880,6 +1894,35 @@ namespace Foxhound
                 tool = null;
                 return p.ExitCode;
             }
+        }
+
+        // `victory warm` with a quarter of the processor's threads (2 to 4), its output to the prepare log; ended with
+        // the title. The warm processes run at idle priority, so the title's threads come first.
+        void StartBackgroundWarm(Dictionary<string, string> env, string logFile)
+        {
+            try
+            {
+                int jobs = Math.Max(2, Math.Min(4, Environment.ProcessorCount / 4));
+                Process p = new Process();
+                p.StartInfo = Info(Victory, "warm --jobs " + jobs, here, env);
+                StreamWriter w = new StreamWriter(logFile, true, new UTF8Encoding(false));
+                w.AutoFlush = true;
+                object gate = new object();
+                lock (gate) { w.WriteLine("> victory.exe warm --jobs " + jobs + " (in the background, while playing)"); }
+                DataReceivedEventHandler on = delegate(object sender, DataReceivedEventArgs e)
+                {
+                    lock (gate) { try { if (e.Data != null) w.WriteLine(e.Data); } catch (ObjectDisposedException) { } }
+                };
+                p.OutputDataReceived += on;
+                p.ErrorDataReceived += on;
+                p.EnableRaisingEvents = true;
+                p.Exited += delegate { lock (gate) { try { w.Dispose(); } catch (Exception) { } } };
+                p.Start();
+                try { p.PriorityClass = ProcessPriorityClass.Idle; } catch (Exception) { }
+                p.BeginOutputReadLine(); p.BeginErrorReadLine();
+                background = p;
+            }
+            catch (Exception) { background = null; }
         }
 
         // Ends a tool or the game. The processes `victory warm` starts end by themselves at their
@@ -1946,6 +1989,7 @@ namespace Foxhound
         void BackToLauncher(string text)
         {
             watch.Stop();
+            EndProcess(background); background = null;
             if (loading != null) { loading.Close(); loading = null; }
             if (menu != null) { menu.Close(); menu = null; }
             if (game != null) { try { game.Dispose(); } catch (Exception) { } game = null; }
@@ -1986,7 +2030,7 @@ namespace Foxhound
             {
                 int code = 0;
                 try { code = game.ExitCode; } catch (InvalidOperationException) { }
-                if (quitting) { Application.Exit(); return; }
+                if (quitting) { EndProcess(background); Application.Exit(); return; }
                 BackToLauncher(window == IntPtr.Zero
                     ? "The title ended before its window appeared (code " + code + ")." + LastError() + " The rest is at the end of the newest log (Logs)."
                     : "The title ended (code " + code + "). Log: " + Path.GetFileName(logPath));
