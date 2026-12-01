@@ -185,7 +185,8 @@ pub(crate) fn cards() -> bool {
 ///
 /// - Unknown (`None`, e.g. WARP): `(16, 512)` MiB.
 /// - `<= 12 GiB` (8–12 GB cards, whose WDDM budget is below 12 GiB): 16 MiB,
-///   and 18% of the budget between 512 and 2048 MiB. At 512 an RTX 4070
+///   and 28% of the budget between 512 and 2048 MiB (18% gave an 8 GB card
+///   1,294 MB; 2048 took an RTX 4060 on PCIe 3.0 x8 from 3 to 7 fps). At 512 an RTX 4070
 ///   SUPER (budget 11,229 MB) kept 592 MB of copies on the card and 5.7 GB in
 ///   the PC's memory, which its shaders read over the bus: the first scene
 ///   cutscene's six heaviest compute passes took 42, 32, 27, 22, 19 and 19 ms
@@ -206,7 +207,7 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     const TWELVE_GIB_MB: u64 = 12 * 1024;
     const TWENTY_GIB_MB: u64 = 20 * 1024;
     if budget_mb <= TWELVE_GIB_MB {
-        (16, (budget_mb * 18 / 100).clamp(512, 2048))
+        (16, (budget_mb * 28 / 100).clamp(512, 2048))
     } else if budget_mb < TWENTY_GIB_MB {
         (4, 2048)
     } else {
@@ -513,14 +514,19 @@ fn window_card_most() -> u64 {
 }
 
 /// The default of [`window_card_most`], in MiB, from the card's budget in
-/// bytes: none when it is not known; 9% of it, at most 1024 MiB, from 8 GiB
+/// bytes: none when it is not known; 14% of it, at most 1024 MiB, from 6 GiB
 /// on. 1024 on an RTX 4070 SUPER (budget 11,229 MB), with the copies of title
 /// buffers at 2048 ([`default_card_limits_mb`]), moved the reads of the
 /// title's allocator off the bus: the release build's gameplay went from
 /// 3 to 21-25 fps (2026-11-26, log coolfox-20261126-140546).
 fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
     match local_vram_budget.map(|b| b >> 20) {
-        Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
+        // From 6 GiB on: an "8 GB" card reports a budget of about 7,200 MB
+        // and got none at 8 GiB, so every draw read the title's allocator
+        // over the bus. RTX 4060 8 GB on PCIe 3.0 x8 (budget 7,189 MB),
+        // 1024 here and 2048 of title buffers: gameplay 3 -> 7 fps, the
+        // card's own time per frame 300+ -> 10-21 ms (2026-12-01).
+        Some(mb) if mb >= 6 * 1024 => (mb * 14 / 100).min(1024),
         _ => 0,
     }
 }
@@ -6945,9 +6951,11 @@ mod window_tests {
         // Unknown (WARP / query failure): the old baseline. <= 12 GiB: 18% of
         // the budget, 512 to 2048 MiB.
         assert_eq!(default_card_limits_mb(None), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(2 * GIB)), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 1474));
-        assert_eq!(default_card_limits_mb(Some(11229 * MIB)), (16, 2021));
+        assert_eq!(default_card_limits_mb(Some(GIB)), (16, 512));
+        assert_eq!(default_card_limits_mb(Some(2 * GIB)), (16, 573));
+        assert_eq!(default_card_limits_mb(Some(7189 * MIB)), (16, 2012));
+        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 2048));
+        assert_eq!(default_card_limits_mb(Some(11229 * MIB)), (16, 2048));
         assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 2048));
 
         // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15 GiB.
@@ -6973,9 +6981,11 @@ mod window_tests {
     fn window_room_follows_the_budget() {
         const GIB: u64 = 1 << 30;
         assert_eq!(super::default_window_card_mb(None), 0);
-        assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 0);
-        assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
-        assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1010);
+        assert_eq!(super::default_window_card_mb(Some(5 * GIB)), 0);
+        assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 860);
+        assert_eq!(super::default_window_card_mb(Some(7189 << 20)), 1006);
+        assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 1024);
+        assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1024);
         assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 1024);
     }
 
