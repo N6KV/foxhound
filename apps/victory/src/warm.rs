@@ -60,7 +60,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    // Each compiler process keeps about one thread busy at idle priority, so
+    // all threads but two can work: two thirds left six of a Ryzen 7 5800X's
+    // sixteen idle while 83,592 pipelines took hours.
+    let jobs = jobs.unwrap_or(cores.saturating_sub(2)).max(1);
     println!(
         "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
         keys.len(),
