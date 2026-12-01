@@ -1343,6 +1343,56 @@ impl Flights {
 /// read, could undo that write. (The merge of a waited-for submission
 /// stores every byte of a differing stretch back into the copy.)
 fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if simd_merge() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is there (checked above).
+        return unsafe { merge_piece_avx2(now, held, title) };
+    }
+    merge_piece_bytes(now, held, title)
+}
+
+/// Whether [`merge_piece`] works 32 bytes at a time (`VICTORY_SIMD_MERGE=0`:
+/// a byte at a time, as before). The byte loop is not vectorized in this build
+/// (no target features): 22 MB a frame took 17 ms, about 1.4 GB/s.
+fn simd_merge() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SIMD_MERGE").is_none_or(|v| v != "0"))
+}
+
+/// [`merge_piece`] with AVX2: each block of `now` is read once; blocks equal
+/// to `held` are left alone (most of a stretch), the others take the card's
+/// bytes where they differ from `held` and the title's elsewhere.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn merge_piece_avx2(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    use std::arch::x86_64::*;
+    let len = now.len().min(held.len()).min(title.len());
+    let mut differs = _mm256_setzero_si256();
+    let mut i = 0;
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len` for all three slices; unaligned loads and stores.
+        unsafe {
+            let n = _mm256_loadu_si256(now.as_ptr().add(i).cast());
+            let h = _mm256_loadu_si256(held.as_ptr().add(i).cast());
+            let same = _mm256_cmpeq_epi8(n, h);
+            if _mm256_movemask_epi8(same) != -1 {
+                let t = _mm256_loadu_si256(title.as_ptr().add(i).cast());
+                // Where the card did not change a byte, the title's; else the card's.
+                let merged = _mm256_blendv_epi8(n, t, same);
+                differs = _mm256_or_si256(differs, _mm256_xor_si256(merged, t));
+                _mm256_storeu_si256(title.as_mut_ptr().add(i).cast(), merged);
+                // The copy's side takes the card's bytes (equal where the same).
+                _mm256_storeu_si256(held.as_mut_ptr().add(i).cast(), n);
+            }
+        }
+        i += 32;
+    }
+    let tail = merge_piece_bytes(&now[i..len], &mut held[i..len], &mut title[i..len]);
+    _mm256_testz_si256(differs, differs) == 0 || tail
+}
+
+/// [`merge_piece`] a byte at a time.
+fn merge_piece_bytes(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
     let mut differs = 0u8;
     for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
         let wrote = if *n != *h { 0xffu8 } else { 0 };
@@ -7442,5 +7492,51 @@ mod wide_thread_tests {
         assert_eq!(super::default_wide_threads(8), 5);
         assert_eq!(super::default_wide_threads(16), 10);
         assert_eq!(super::default_wide_threads(32), 10);
+    }
+}
+
+#[cfg(test)]
+mod merge_bench {
+    /// Throughput of `merge_piece` (ignored: a measurement).
+    #[test]
+    #[ignore]
+    fn merge_piece_speed() {
+        let n = 22 << 20;
+        let now: Vec<u8> = (0..n).map(|i| (i * 7 % 251) as u8).collect();
+        let mut held: Vec<u8> = (0..n).map(|i| if i % 64 == 0 { 1 } else { (i * 7 % 251) as u8 }).collect();
+        let mut title = vec![3u8; n];
+        let t = std::time::Instant::now();
+        let mut d = false;
+        for _ in 0..10 {
+            d |= super::merge_piece(&now, &mut held, &mut title);
+        }
+        let ms = t.elapsed().as_secs_f64() * 1000.0 / 10.0;
+        println!("merge_piece: 22 MB in {ms:.2} ms ({:.1} GB/s) {d}", n as f64 / ms / 1e6);
+    }
+}
+
+#[cfg(test)]
+mod merge_simd_tests {
+    /// The AVX2 merge gives the byte merge's results, lengths not a multiple of 32 too.
+    #[test]
+    fn simd_and_byte_merge_agree() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for len in [0usize, 1, 31, 32, 33, 95, 1000, 4096 + 7] {
+            let now: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            // Most bytes equal, as in a real stretch.
+            let held: Vec<u8> = now.iter().map(|&b| if next() % 8 == 0 { b ^ 0x5a } else { b }).collect();
+            let title: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let (mut h1, mut t1) = (held.clone(), title.clone());
+            let (mut h2, mut t2) = (held.clone(), title.clone());
+            let a = super::merge_piece_bytes(&now, &mut h1, &mut t1);
+            let b = super::merge_piece(&now, &mut h2, &mut t2);
+            assert_eq!((a, &h1, &t1), (b, &h2, &t2), "len {len}");
+        }
     }
 }
