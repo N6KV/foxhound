@@ -1966,7 +1966,8 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`]: three eighths of the logical processors, 2 to 8
+/// How many threads are kept for [`wide`]: five eighths of the logical processors, 2 to 10
+/// ([`default_wide_threads`]; three eighths, 2 to 8, until 2026-12-01)
 /// (`VICTORY_WIDE_THREADS=<n>`, 1 to 32, in its place). A quarter of them, 2 to 6, until
 /// 2026-11-27: on 16 logical processors 4 threads; with 8, the first cutscenes had 13
 /// seconds of 256 at 40 ms a frame or more in place of 28, and the stretch in which a scene
@@ -1982,8 +1983,16 @@ fn wide_threads() -> usize {
         if let Some(n) = asked {
             tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
         }
-        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| default_wide_threads(n.get())))
     })
+}
+
+/// [`wide_threads`]' default for `logical` processors: five eighths, 2 to 10.
+/// Three eighths (6 of 16) left a Ryzen 7 5800X's refreshes at 50-55 ms a
+/// frame; 10 took them to 37-43 ms with the title at 9-11 fps (2026-12-01).
+/// Past that the refreshes are bound by the PC's memory, not by threads.
+fn default_wide_threads(logical: usize) -> usize {
+    (logical * 5 / 8).clamp(2, 10)
 }
 
 fn workers() -> &'static Workers {
@@ -7422,5 +7431,16 @@ mod diff_tests {
         let mut held = vec![7u8; 4096];
         let new = held.clone();
         assert!(diff_into(&mut held, &new, 256).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod wide_thread_tests {
+    #[test]
+    fn five_eighths_between_two_and_ten() {
+        assert_eq!(super::default_wide_threads(2), 2);
+        assert_eq!(super::default_wide_threads(8), 5);
+        assert_eq!(super::default_wide_threads(16), 10);
+        assert_eq!(super::default_wide_threads(32), 10);
     }
 }
