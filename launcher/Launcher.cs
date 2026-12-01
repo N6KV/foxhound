@@ -1454,7 +1454,6 @@ namespace Foxhound
         Process game;          // the running title
         Process tool;          // a preparing tool
         Process background;    // `victory warm` left compiling while the title runs (after Skip)
-        volatile bool skippedWarm;
         volatile bool cancelled;
         StreamWriter log;
         string logPath = "";
@@ -1746,8 +1745,7 @@ namespace Foxhound
             string console = Settings.SeriesS(store) ? "series-s" : "series-x";
             cancelled = false;
             loading = new LoadingForm();
-            skippedWarm = false;
-            loading.Skipped += delegate { skippedWarm = true; EndProcess(tool); };
+            loading.Skipped += delegate { EndProcess(tool); };
             loading.Cancelled += delegate { cancelled = true; EndProcess(tool); EndProcess(game); EndProcess(background); };
             loading.Show();
             Hide();
@@ -1816,10 +1814,12 @@ namespace Foxhound
                     if (last > 0) { int t = last; Ui(delegate { store.Set("shader_total", t.ToString()); store.Save(); }); }
                 }
                 began = DateTime.Now;
-                Stage("Compiling pipelines", "Those earlier runs asked for. Seconds; much longer after an update of Foxhound or of the graphics driver.", -1, 0);
+                Stage("Compiling pipelines", prepareOnly ? "All of them, for the next start." : "Those earlier runs used; the rest is compiled in the background while you play.", -1, 0);
                 int known = -1;
                 Ui(delegate { if (loading != null) loading.CanSkip(true); });
-                RunTool("warm", toolEnv, prepLog, delegate(string line)
+                // Before the title: only the pipelines earlier runs used (seconds to a few minutes); the rest follows in the
+                // background while it runs. --prepare compiles them all.
+                RunTool(prepareOnly ? "warm" : "warm --used", toolEnv, prepLog, delegate(string line)
                 {
                     Match k = Regex.Match(line, @"^(\d+) pipelines known");
                     if (k.Success) known = int.Parse(k.Groups[1].Value);
@@ -1834,9 +1834,9 @@ namespace Foxhound
                 });
                 Ui(delegate { if (loading != null) loading.CanSkip(false); });
                 if (cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
-                // Skipped: the rest is compiled on, by a few processes at idle priority, while the title runs
-                // (what is made is written down at once, so the next start begins where this one ended).
-                if (skippedWarm && !prepareOnly) StartBackgroundWarm(toolEnv, prepLog);
+                // The rest is compiled by a few processes at idle priority while the title runs (what is made is
+                // written down at once, so the next start begins where this one ended).
+                if (!prepareOnly) StartBackgroundWarm(toolEnv, prepLog);
                 if (prepareOnly)
                 {
                     Ui(delegate { if (loading != null) { loading.Close(); loading = null; } Application.Exit(); });
